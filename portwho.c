@@ -1,5 +1,7 @@
+#include <errno.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,103 +14,39 @@ typedef struct {
     size_t cap;
 } List;
 
-List *list_create(size_t init_cap) {
-    List *list = malloc(sizeof(List));
-
-    list->items = malloc(sizeof(int) * init_cap);
-    list->len = 0;
-    list->cap = init_cap;
-
-    return list;
-}
-
-void list_add(List *list, int item) {
-    if (list->len == list->cap) {
-        list->cap *= 2;
-        list->items = realloc(list->items, sizeof(int) * list->cap);
-    }
-    list->items[list->len++] = item;
-}
-
-List *get_inodes(char *hex_port) {
-    FILE *file = fopen("/proc/net/tcp", "r");
-
-    if (file == NULL) {
-        perror("fopen");
-        return EXIT_FAILURE;
-    }
-
-    List *list = list_create(8);
-
-    char ch;
-
-    int row = 0;
-
-    while (ch != EOF) {
-
-        char buf[512] = {0};
-        int count = 0;
-
-        ch = getc(file);
-
-        if (ch == EOF) {
-            break;
-        }
-
-        while ((ch != '\n') && (ch != EOF)) {
-            buf[count++] = ch;
-            ch = getc(file);
-        }
-
-        if (row == 0) {
-            row++;
-            continue;
-        }
-
-        row++;
-
-        char *token = strtok(buf, " ");
-
-        int column = 0;
-        while (column <= 9) {
-
-            if (column == 2) { // dest ports
-                char tmp_cmp[5];
-                for (int i = 9; i < 13; i++) {
-                    tmp_cmp[i - 9] = token[i];
-                }
-                tmp_cmp[5] = '\0';
-
-                if (strcmp(tmp_cmp, hex_port) == 0) {
-
-                } else {
-                    break;
-                }
-            }
-
-            if (column == 9) { // inodes
-                list_add(list, atoi(token));
-                break;
-            }
-
-            token = strtok(NULL, " ");
-            column++;
-        }
-    }
-
-    return list;
-}
+List *list_create(size_t init_cap);
+int list_add(List *list, int item);
+void list_destroy(List *list);
+long parse_tcp_entry(char *line, const char *hex_port);
+List *get_inodes(const char *hex_port);
+int str_is_num(const char *str);
 
 // Lo siento, Alberto del futuro
-int main(int argc, char **argv) {
+int main(int argc, char *argv[]) {
     if (argc != 2) {
         printf("Wrong usage >:(\n");
         exit(EXIT_FAILURE);
     }
 
+    char *endptr;
+    long port = strtol(argv[1], &endptr, 10);
+
+    if (endptr == argv[1] || *endptr != '\0' || port < 1 || port > 65535) {
+        printf("Invalid port\n");
+        exit(EXIT_FAILURE);
+    }
+
     // parse port from user
     char hex_port[5];
-    sprintf(hex_port, "%04X", atoi(argv[1]));
+    snprintf(hex_port, sizeof(hex_port), "%04lX", port);
+
+    // any non-numerical character will be treated as 0000
+    if (strcmp(hex_port, "0000") == 0) {
+        printf("Invalid port\n");
+        exit(EXIT_FAILURE);
+    }
+
+    printf("hex_port: %s\n", hex_port);
 
     List *inodes = get_inodes(hex_port);
 
@@ -120,24 +58,14 @@ int main(int argc, char **argv) {
 
     struct dirent *entry;
     while ((entry = readdir(dir)) != NULL) {
-        int is_num = 1;
-        int idx = 0;
-        while (1) {
-            if (entry->d_name[idx] == '\0') {
-                break;
-            } else if (!isdigit(entry->d_name[idx])) { // skip on the non-number dirs
-                is_num = 0;
-                break;
-            }
-            idx++;
-        }
 
-        if (is_num) {
-            char path[256];
+        // parse number directories
+        if (str_is_num(entry->d_name)) {
+            char path[1024];
 
             snprintf(path, sizeof(path), "/proc/%s/fd", entry->d_name);
-            DIR *subdir = opendir(path);
 
+            DIR *subdir = opendir(path);
             if (subdir == NULL) {
                 continue;
             }
@@ -146,32 +74,31 @@ int main(int argc, char **argv) {
             while ((subentry = readdir(subdir)) != NULL) {
                 snprintf(path, sizeof(path), "/proc/%s/fd/%s", entry->d_name, subentry->d_name);
 
-                char buffer[256];
-                char tmp_buffer[256];
+                char link_str[256];
                 char inode[16];
 
-                ssize_t len = readlink(path, buffer, sizeof(buffer) - 1);
+                ssize_t len = readlink(path, link_str, sizeof(link_str) - 1);
 
-                if (len != -1) {
-                    buffer[len] = '\0';
+                if (len == -1) {
+                    continue;
                 }
 
-                for (int i = 0; i < 6; i++) {
-                    tmp_buffer[i] = buffer[i];
-                }
-                tmp_buffer[6] = '\0';
+                link_str[len] = '\0';
 
-                char ch;
-                if (strcmp(tmp_buffer, "socket") == 0) {
-                    int start = 8;
-                    ch = buffer[start];
-                    int i = 0;
-                    while (buffer[start] != ']' && buffer[start] != '\0' && i < sizeof(inode) - 1) {
-                        inode[i++] = buffer[start++];
+                // link_str looks like : "socket:[12345]"
+                if (strncmp(link_str, "socket", 6) == 0) {
+                    size_t start = strcspn(link_str, "[") + 1;
+                    size_t end = strcspn(link_str, "]");
+                    size_t len = end - start;
+
+                    if (end > start && end - start < sizeof(inode)) {
+                        memcpy(inode, link_str + start, len);
+                        inode[len] = '\0';
+                    } else {
+                        continue;
                     }
 
-                    inode[i] = '\0';
-
+                    // check for matching inodes
                     for (int i = 0; i < inodes->len; i++) {
                         char inode_str[256];
                         snprintf(inode_str, sizeof(inode_str), "%d", inodes->items[i]);
@@ -180,29 +107,155 @@ int main(int argc, char **argv) {
                             char f_path[512];
                             snprintf(f_path, sizeof(f_path), "/proc/%s/comm", entry->d_name);
 
-                            char p_name[256];
-
                             FILE *comm = fopen(f_path, "r");
-                            char chr = getc(comm);
-                            int i = 0;
-                            while(chr != EOF) {
-                                p_name[i++] = chr;
-                                chr = getc(comm);
+                            if (comm == NULL) {
+                                perror("fopen");
+                                continue;
                             }
+
+                            char p_name[256];
+                            fgets(p_name, sizeof(p_name), comm);
 
                             fclose(comm);
 
-                            p_name[i] = '\0';
                             printf("%s", p_name);
                         }
                     }
                 }
             }
-
             closedir(subdir);
         }
     }
+    closedir(dir);
 
-    free(inodes);
+    list_destroy(inodes);
     return EXIT_SUCCESS;
+}
+
+List *list_create(size_t init_cap) {
+    List *list = malloc(sizeof(List));
+    if (list == NULL) {
+        perror("malloc");
+        return NULL;
+    }
+
+    list->items = malloc(sizeof(int) * init_cap);
+    if (list->items == NULL) {
+        perror("malloc");
+        free(list);
+        return NULL;
+    }
+
+    list->len = 0;
+    list->cap = init_cap;
+
+    return list;
+}
+
+int list_add(List *list, const int item) {
+    if (list->len == list->cap) {
+        size_t new_cap = list->cap * 2;
+        int *tmp = realloc(list->items, sizeof(list->items[0]) * new_cap);
+        if (tmp == NULL) {
+            perror("realloc");
+            return 0;
+        }
+
+        list->items = tmp;
+        list->cap *= 2;
+    }
+    list->items[list->len++] = item;
+    return 1;
+}
+
+void list_destroy(List *list) {
+    if (list == NULL) {
+        return;
+    }
+
+    free(list->items);
+    free(list);
+}
+
+long parse_tcp_entry(char *line, const char *hex_port) {
+    char *token = strtok(line, " \t\n");
+    int col = 0;
+
+    while (token != NULL && col <= 9) {
+
+        if (col == 2) { // destination address col
+            char current_port[5];
+
+            // Extract the last 4 characters (port)
+            strcpy(current_port, token + strlen(token) - 4);
+
+            if (strcmp(current_port, hex_port) != 0) {
+                return -1; // Invalid row
+            }
+        }
+
+        if (col == 9) { // inodes col
+            char *endptr;
+            errno = 0;
+
+            long inode = strtol(token, &endptr, 10);
+            if (errno == ERANGE || endptr == token || *endptr != '\0') {
+                return -1;
+            }
+
+            return inode;
+        }
+
+        token = strtok(NULL, " \t\n");
+        col++;
+    }
+
+    return -1;
+}
+
+List *get_inodes(const char *hex_port) {
+    FILE *tcp_file = fopen("/proc/net/tcp", "r");
+    if (tcp_file == NULL) {
+        perror("fopen");
+        return NULL;
+    }
+
+    List *inode_list = list_create(8);
+    if (inode_list == NULL) {
+        fclose(tcp_file);
+        return NULL;
+    }
+
+    char line[256];
+    int row = 0;
+
+    // Read every line of /proc/net/tcp
+    while (fgets(line, sizeof(line), tcp_file) != NULL) {
+        if (row++ == 0) { // Skip headers
+            continue;
+        }
+
+        long inode = parse_tcp_entry(line, hex_port);
+
+        if (inode != -1) {
+            list_add(inode_list, inode);
+        }
+    }
+
+    fclose(tcp_file);
+    return inode_list;
+}
+
+int str_is_num(const char *str) {
+    if (str == NULL || *str == '\0')
+        return 0;
+
+    while (*str) {
+        if (!isdigit((unsigned char)*str))
+            return 0;
+
+        str++;
+    }
+
+    return 1;
 }
